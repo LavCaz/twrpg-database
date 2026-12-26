@@ -233,3 +233,4 @@ html, body, #root { height: 100dvh; }
   .node { flex-wrap: wrap; gap: 2px 8px; }
   .goals li { flex-wrap: wrap; } .goals li > :first-child { flex-basis: 100%; text-align: left; }
 }
+.offline { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 12px; width: max-content; max-width: 92vw; background: var(--raise); border: 1px solid var(--verdigris); padding: 10px 16px; }

@@ -14955,5 +14955,50 @@ function App() {
 		]
 	});
 }
+// src/web/offline.ts
+/** 오프라인 저장을 켜고, 새 내용이 있으면 반영한다. 저장이 막힌 환경에서는 평소처럼 온라인으로만 동작한다 */
+function notice(text, button) {
+	document.querySelector(".offline")?.remove();
+	const p = document.createElement("div");
+	p.className = "offline";
+	p.setAttribute("role", "status");
+	p.textContent = text;
+	if (button) {
+		const b = document.createElement("button");
+		b.className = "small";
+		b.textContent = button;
+		b.onclick = () => location.reload();
+		p.append(b);
+	} else setTimeout(() => p.remove(), 6e3);
+	document.body.append(p);
+}
+function enableOffline() {
+	if (!("serviceWorker" in navigator)) return;
+	const sw = navigator.serviceWorker;
+	let had = !!sw.controller, touched = false;
+	for (const t of [
+		"keydown",
+		"pointerdown",
+		"input"
+	]) addEventListener(t, () => {
+		touched = true;
+	}, {
+		once: true,
+		capture: true
+	});
+	sw.addEventListener("controllerchange", () => {
+		if (!had) {
+			had = true;
+			notice("이제 인터넷 없이도 열 수 있습니다.");
+		} else if (touched) notice("아이템이 업데이트됐습니다.", "새로고침");
+		else location.reload();
+	});
+	sw.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
+		document.addEventListener("visibilitychange", () => {
+			if (!document.hidden) reg.update().catch(() => {});
+		});
+	}, () => {});
+}
 // src/web/main.tsx
 import_client.createRoot(document.getElementById("root")).render(/* @__PURE__ */ import_jsx_runtime.jsx(Provider, { children: /* @__PURE__ */ import_jsx_runtime.jsx(App, {}) }));
+enableOffline();
