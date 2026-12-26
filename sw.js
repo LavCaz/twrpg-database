@@ -1,10 +1,10 @@
 // 사이트 전체를 브라우저에 저장해 인터넷 없이도 열리게 한다.
 // VERSION 과 FILES(파일별 해시)는 npm run web 이 채운다. 내용이 바뀌면 새 묶음을 모두 받은 뒤 한꺼번에 바꾼다.
-const VERSION = '44cf351b6255'
+const VERSION = '8b4caf9efc3f'
 const FILES = {
   "index.html": "sha256-S6EZN2xkPArwEG/gPcmr2LjixHsuvtTDHkiWiU6vU9s=",
-  "app.js": "sha256-m6+v93J1Syy9LckuOzs3+g+pNtw+dj/ce5JSSBFjGJc=",
-  "index.css": "sha256-m9/OWxCDr13w7fhnnc32lruv0Uq+vR5rKfxtj9UZYAU=",
+  "app.js": "sha256-vjQmWw7q9U8VeruKg8DAE2fSJc0p8lpWzHc/qWMU0jY=",
+  "index.css": "sha256-EkfIZQCqRxwQ3EyiqAeqFoziQNi9CneOHJJdAsqbDaE=",
   "items.json": "sha256-Wyfs2COR8caqRl2n0F9/BdeK6xEDhbD/tUksqWLeVaw=",
   "settings.json": "sha256-6DmxhDKlYePAcbqCeuHK4wXSUdVT+DN2P0kU9kZ5HH4=",
   "icons.webp": "sha256-+H7VDqgr9EaOhtJx0E56h4RTB5nMTvr5gg5pBuZMXwg=",

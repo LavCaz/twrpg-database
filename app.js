@@ -11516,12 +11516,16 @@ function parseStatLine(raw, strict) {
 var emptyFilter = () => ({
 	grades: [],
 	slots: [],
+	weapons: [],
 	levelMin: null,
 	levelMax: null,
 	favorite: false,
 	sort: "relevance",
 	desc: true
 });
+/** 근접·총·활 같은 무기 종류. 추가 항목 "무기 종류" 에 적힌 값을 쓴다 */
+var weaponType = (i) => i.fields.find((f) => f.key === "무기 종류")?.value ?? "";
+var weaponTypes = (items) => [...new Set(items.map(weaponType))].filter(Boolean).sort((a, b) => a.localeCompare(b, "ko"));
 var list = (...s) => s.map(norm).filter(Boolean);
 function buildIndex(items) {
 	const statNames = /* @__PURE__ */ new Set();
@@ -11616,6 +11620,7 @@ function search(index, query, f, gradeOrder) {
 		if (f.favorite && !item.favorite) continue;
 		if (f.grades.length && !f.grades.includes(item.grade)) continue;
 		if (f.slots.length && !f.slots.includes(item.slot)) continue;
+		if (f.weapons.length && !f.weapons.includes(weaponType(item))) continue;
 		if (f.levelMin !== null && (item.level === null || item.level < f.levelMin)) continue;
 		if (f.levelMax !== null && (item.level === null || item.level > f.levelMax)) continue;
 		if (!q.conditions.every((c) => condOk(item, c))) continue;
@@ -14084,6 +14089,259 @@ function Register({ onSaved }) {
 		})]
 	});
 }
+// src/shared/drops.ts
+var DROP_KIND = {
+	boss: "보스",
+	field: "필드 몬스터",
+	event: "이벤트"
+};
+var MANY = "여러 몬스터";
+/** 획득처 글에서 드랍·이벤트 정보만 뽑는다. 상점 구매·교환 같은 다른 획득 방법은 제외한다 */
+function parseObtain(text) {
+	const out = [];
+	for (const raw of text.split("\n")) {
+		const line = raw.trim();
+		let m = /^드랍:\s*(.+?)\.?$/.exec(line);
+		if (m) {
+			const same = /^(.+?)\s*\((?:각\s*)?([\d.]+)%\)$/.exec(m[1]);
+			if (same && !same[1].includes("%")) {
+				for (const n of same[1].split(/,\s*/)) out.push({
+					name: n.trim(),
+					kind: "field",
+					rate: Number(same[2]),
+					how: ""
+				});
+				continue;
+			}
+			for (const part of m[1].split(/,\s*/)) {
+				const p = /^(.+?)\s+([\d.]+)%$/.exec(part);
+				out.push({
+					name: (p ? p[1] : part).trim(),
+					kind: "boss",
+					rate: p ? Number(p[2]) : null,
+					how: ""
+				});
+			}
+			continue;
+		}
+		m = /^(\S+ 이벤트)(?::| 재화\.)\s*(.+)$/.exec(line);
+		if (m) {
+			const p = /^(.+?)에서 ([\d.]+)% 확률로 드랍/.exec(m[2]);
+			out.push({
+				name: m[1],
+				kind: "event",
+				rate: p ? Number(p[2]) : null,
+				how: p ? p[1] : /^.+?(?:\.(?=\s|$)|$)/.exec(m[2])[0].replace(/\.$/, "")
+			});
+			continue;
+		}
+		if (/드랍합니다/.test(line)) out.push({
+			name: MANY,
+			kind: "field",
+			rate: null,
+			how: line
+		});
+	}
+	return out;
+}
+function buildDrops(items, gradeOrder) {
+	const map = /* @__PURE__ */ new Map();
+	for (const item of items) for (const f of parseObtain(item.obtain)) {
+		const k = norm(f.name);
+		const s = map.get(k) ?? {
+			name: f.name,
+			kind: f.kind,
+			drops: []
+		};
+		map.set(k, s);
+		if (f.kind === "boss") s.kind = "boss";
+		s.drops.push({
+			item,
+			rate: f.rate,
+			how: f.how
+		});
+	}
+	const rank = (i) => gradeOrder.indexOf(i.grade);
+	const kinds = [
+		"boss",
+		"field",
+		"event"
+	];
+	const top = /* @__PURE__ */ new Map();
+	for (const s of map.values()) {
+		s.drops.sort((a, b) => rank(b.item) - rank(a.item) || (b.rate ?? -1) - (a.rate ?? -1) || displayName(a.item).localeCompare(displayName(b.item), "ko"));
+		top.set(s, Math.max(...s.drops.map((d) => rank(d.item))));
+	}
+	return [...map.values()].sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind) || Number(a.name === MANY) - Number(b.name === MANY) || top.get(b) - top.get(a) || a.name.localeCompare(b.name, "ko"));
+}
+/** 한 번 나오는 데 필요한 평균 횟수 (기본 확률로 단순 계산) */
+var oneIn = (rate) => {
+	const n = 100 / rate;
+	return n <= 1 ? "항상" : `${n < 10 ? Number(n.toFixed(1)) : Math.round(n).toLocaleString("en-US")}번에 1번`;
+};
+// src/renderer/src/Drops.tsx
+function Drops({ onOpen }) {
+	const { items, graph, inventory, gradeOrder } = useStore();
+	const [query, setQuery] = import_react.useState("");
+	const [kind, setKind] = import_react.useState(null);
+	const [onlyNeed, setOnlyNeed] = import_react.useState(false);
+	const [picked, setPicked] = import_react.useState(null);
+	const sources = import_react.useMemo(() => buildDrops(items, gradeOrder), [items, gradeOrder]);
+	const need = import_react.useMemo(() => {
+		const goals = items.filter((i) => i.favorite);
+		return /* @__PURE__ */ new Set([...goals.map((i) => i.id), ...totals(graph, goals, inventory).filter((t) => t.missing > 0 && t.item).map((t) => t.item.id)]);
+	}, [
+		items,
+		graph,
+		inventory
+	]);
+	const q = normQuery(query);
+	const list = sources.map((s) => ({
+		...s,
+		need: s.drops.filter((d) => need.has(d.item.id)).length
+	})).filter((s) => (!kind || s.kind === kind) && (!onlyNeed || s.need > 0) && (!q || hangulFind(q, norm(s.name)) >= 0 || s.drops.some((d) => [d.item.nameKo, d.item.nameEn].some((n) => n && hangulFind(q, norm(n)) >= 0))));
+	const cur = sources.find((s) => s.name === picked);
+	const drops = cur?.drops.filter((d) => !onlyNeed || need.has(d.item.id)) ?? [];
+	return /* @__PURE__ */ import_jsx_runtime.jsxs("main", {
+		className: `browse ${cur ? "has-item" : ""}`,
+		children: [/* @__PURE__ */ import_jsx_runtime.jsxs("aside", { children: [
+			/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: "bar",
+				children: [/* @__PURE__ */ import_jsx_runtime.jsx("input", {
+					className: "grow",
+					value: query,
+					spellCheck: false,
+					"aria-label": "드랍 검색",
+					placeholder: "보스 또는 아이템 이름",
+					onChange: (e) => setQuery(e.target.value)
+				}), /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+					className: "count",
+					children: [list.length, "곳"]
+				})]
+			}),
+			/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: "bar",
+				children: [/* @__PURE__ */ import_jsx_runtime.jsx("span", {
+					className: "chips",
+					children: Object.keys(DROP_KIND).map((k) => /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+						className: "small",
+						"aria-pressed": kind === k,
+						onClick: () => setKind(kind === k ? null : k),
+						children: DROP_KIND[k]
+					}, k))
+				}), /* @__PURE__ */ import_jsx_runtime.jsxs("label", {
+					className: "check",
+					children: [/* @__PURE__ */ import_jsx_runtime.jsx("input", {
+						type: "checkbox",
+						checked: onlyNeed,
+						onChange: (e) => setOnlyNeed(e.target.checked)
+					}), "제작 목표에 필요한 것만"]
+				})]
+			}),
+			/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: "sources",
+				children: [list.map((s) => /* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+					className: "source",
+					"aria-current": s.name === picked,
+					onClick: () => setPicked(s.name),
+					children: [/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+						className: "grow",
+						children: [s.name, /* @__PURE__ */ import_jsx_runtime.jsxs("small", { children: [
+							DROP_KIND[s.kind],
+							" · ",
+							s.drops.length,
+							"개"
+						] })]
+					}), s.need > 0 && /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+						className: "tag warn",
+						children: ["필요 ", s.need]
+					})]
+				}, s.name)), !list.length && /* @__PURE__ */ import_jsx_runtime.jsx("p", {
+					className: "empty",
+					children: onlyNeed && !need.size ? "아이템 상세 화면의 ☆ 를 눌러 제작 목표를 먼저 정해 주세요." : "조건에 맞는 곳이 없습니다."
+				})]
+			})
+		] }), /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+			className: "pane",
+			children: cur ? /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: "page",
+				children: [
+					/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: "row",
+						children: [/* @__PURE__ */ import_jsx_runtime.jsx("button", {
+							className: "small to-list",
+							onClick: () => setPicked(null),
+							children: "목록으로"
+						}), /* @__PURE__ */ import_jsx_runtime.jsx("h2", { children: cur.name })]
+					}),
+					/* @__PURE__ */ import_jsx_runtime.jsxs("table", {
+						className: "drops",
+						children: [/* @__PURE__ */ import_jsx_runtime.jsx("thead", { children: /* @__PURE__ */ import_jsx_runtime.jsxs("tr", { children: [
+							/* @__PURE__ */ import_jsx_runtime.jsx("th", {
+								colSpan: 2,
+								children: "아이템"
+							}),
+							/* @__PURE__ */ import_jsx_runtime.jsx("th", {
+								className: "n",
+								children: "확률"
+							}),
+							/* @__PURE__ */ import_jsx_runtime.jsx("th", {
+								className: "n",
+								children: cur.kind === "event" ? "상자 기준" : "처치 기준"
+							})
+						] }) }), /* @__PURE__ */ import_jsx_runtime.jsx("tbody", { children: drops.map((d, i) => /* @__PURE__ */ import_jsx_runtime.jsxs("tr", {
+							className: need.has(d.item.id) ? "need" : "",
+							children: [
+								/* @__PURE__ */ import_jsx_runtime.jsx("td", {
+									className: "pic",
+									children: /* @__PURE__ */ import_jsx_runtime.jsx(Thumb, { item: d.item })
+								}),
+								/* @__PURE__ */ import_jsx_runtime.jsxs("td", { children: [
+									/* @__PURE__ */ import_jsx_runtime.jsx(MaterialName, {
+										name: displayName(d.item),
+										item: d.item,
+										onOpen
+									}),
+									need.has(d.item.id) && /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+										className: "state",
+										children: " 목표에 필요"
+									}),
+									/* @__PURE__ */ import_jsx_runtime.jsx("small", { children: [
+										d.item.grade,
+										d.item.slot,
+										d.how
+									].filter(Boolean).join(" · ") })
+								] }),
+								/* @__PURE__ */ import_jsx_runtime.jsx("td", {
+									className: "n",
+									children: d.rate === null ? /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+										className: "none",
+										children: "방법 참고"
+									}) : `${d.rate}%`
+								}),
+								/* @__PURE__ */ import_jsx_runtime.jsx("td", {
+									className: "n",
+									children: d.rate !== null && oneIn(d.rate)
+								})
+							]
+						}, i)) })]
+					}),
+					!drops.length && /* @__PURE__ */ import_jsx_runtime.jsx("p", {
+						className: "empty",
+						children: "제작 목표에 필요한 아이템이 없습니다."
+					}),
+					/* @__PURE__ */ import_jsx_runtime.jsx("p", {
+						className: "hint",
+						children: "횟수는 기본 확률로 단순 계산한 평균입니다. 난이도, 이벤트, 누적 확률에 따라 실제와 다를 수 있습니다."
+					})
+				]
+			}) : /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: "welcome",
+				children: [/* @__PURE__ */ import_jsx_runtime.jsx("h2", { children: "보스나 이벤트를 선택하세요" }), /* @__PURE__ */ import_jsx_runtime.jsx("p", { children: "드랍 아이템과 확률을 볼 수 있습니다. 제작 목표를 정해 두면 필요한 재료를 주는 곳을 표시합니다." })]
+			})
+		}, picked)]
+	});
+}
 // src/shared/compare.ts
 /** 첫 번째 아이템 기준 차이. 한쪽에 없는 수치 능력치는 0 으로 본다 */
 function compareStats(items) {
@@ -14097,7 +14355,7 @@ function compareStats(items) {
 			stats: items.map(() => []),
 			diffs: [],
 			best: null,
-			lowerBetter: /^받는 (데미지|피해)/.test(s.name) && !s.name.endsWith("감소")
+			lowerBetter: /^(받는 (데미지|피해)|부활 대기)/.test(s.name) && !s.name.endsWith("감소")
 		});
 		rows.get(k).stats[i].push(s);
 	}));
@@ -14113,6 +14371,311 @@ function compareStats(items) {
 	return [...rows.values()];
 }
 var rowValue = (r, i) => r.stats[i].reduce((a, s) => a + (s.max ?? s.value ?? 0), 0);
+// src/shared/gear.ts
+var GEAR_SLOTS = [
+	"무기",
+	"방어구",
+	"머리보호구",
+	"장신구",
+	"날개",
+	"아이콘"
+];
+var MAIN_STATS = [
+	"힘",
+	"민첩성",
+	"지능"
+];
+/** 세트마다 장비 능력치를 이름과 단위가 같은 것끼리 더한다 */
+var sumSets = (sets) => compareStats(sets.map((s) => ({ stats: s.flatMap((i) => i.stats) })));
+/** 고른 스탯 + 주 스탯 + 모든 스탯. % 로 적힌 수치는 넣지 않는다 */
+function mainTotal(set, main) {
+	const names = new Set([
+		main,
+		"주 스탯",
+		"모든 스탯"
+	].map(canonStat));
+	return set.flatMap((i) => i.stats).filter((s) => !s.unit && names.has(canonStat(s.name))).reduce((a, s) => a + (s.max ?? s.value ?? 0), 0);
+}
+// src/renderer/src/Gear.tsx
+var KEY = "twrpg-gear";
+var EMPTY = {
+	sets: [
+		{},
+		{},
+		{}
+	],
+	active: 0,
+	main: ""
+};
+/** 장비 세트는 이 컴퓨터(웹은 브라우저)에만 저장한다 */
+function useGear() {
+	const [gear, setGear] = import_react.useState(() => {
+		try {
+			const g = JSON.parse(localStorage.getItem(KEY) ?? "");
+			return g.sets.length === 3 ? {
+				...EMPTY,
+				...g
+			} : EMPTY;
+		} catch {
+			return EMPTY;
+		}
+	});
+	return [gear, (g) => {
+		setGear(g);
+		try {
+			localStorage.setItem(KEY, JSON.stringify(g));
+		} catch {}
+	}];
+}
+var isGear = (i) => GEAR_SLOTS.includes(i.slot);
+var putOn = (g, i) => ({
+	...g,
+	sets: g.sets.map((s, n) => n === g.active ? {
+		...s,
+		[i.slot]: i.id
+	} : s)
+});
+function Gear({ gear, onChange, onOpen }) {
+	const { graph, index, items, gradeColor, gradeOrder } = useStore();
+	const [slot, setSlot] = import_react.useState(null);
+	const [query, setQuery] = import_react.useState("");
+	const [weapons, setWeapons] = import_react.useState([]);
+	const worn = import_react.useMemo(() => gear.sets.map((s) => GEAR_SLOTS.map((k) => graph.byId.get(s[k] ?? -1)).filter((i) => i !== void 0)), [gear.sets, graph]);
+	const rows = import_react.useMemo(() => sumSets(worn), [worn]);
+	const types = import_react.useMemo(() => weaponTypes(items), [items]);
+	const hits = import_react.useMemo(() => slot ? search(index, query, {
+		...emptyFilter(),
+		slots: [slot],
+		weapons: slot === "무기" ? weapons : []
+	}, gradeOrder) : [], [
+		index,
+		query,
+		slot,
+		weapons,
+		gradeOrder
+	]);
+	const set = gear.sets[gear.active], now = worn[gear.active];
+	const shown = worn.map((_, n) => n).filter((n) => n === gear.active || worn[n].length > 0);
+	const change = (s) => onChange({
+		...gear,
+		sets: gear.sets.map((x, n) => n === gear.active ? s : x)
+	});
+	const effects = now.flatMap((i) => i.effects.map((e) => ({
+		i,
+		e
+	})));
+	const cell = (n, v, base, unit, lower, text) => /* @__PURE__ */ import_jsx_runtime.jsxs("td", {
+		className: "n",
+		children: [text, n !== gear.active && /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+			className: `diff ${v === base ? "" : v > base !== lower ? "up" : "down"}`,
+			children: fmtDiff(v - base, unit)
+		})]
+	}, n);
+	return /* @__PURE__ */ import_jsx_runtime.jsx("main", { children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+		className: "page wide gear",
+		children: [
+			/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: "row",
+				children: [
+					/* @__PURE__ */ import_jsx_runtime.jsx("h2", {
+						className: "grow",
+						children: "장비 세트"
+					}),
+					/* @__PURE__ */ import_jsx_runtime.jsx("span", {
+						className: "chips",
+						children: gear.sets.map((_, n) => /* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+							className: "small",
+							"aria-pressed": n === gear.active,
+							onClick: () => onChange({
+								...gear,
+								active: n
+							}),
+							children: [
+								"세트 ",
+								n + 1,
+								worn[n].length > 0 && ` (${worn[n].length})`
+							]
+						}, n))
+					}),
+					/* @__PURE__ */ import_jsx_runtime.jsx("button", {
+						className: "small",
+						disabled: !now.length,
+						onClick: () => change({}),
+						children: "이 세트 비우기"
+					})
+				]
+			}),
+			/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+				className: "slots",
+				children: GEAR_SLOTS.map((k) => {
+					const i = graph.byId.get(set[k] ?? -1);
+					return /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: `slot ${slot === k ? "on" : ""}`,
+						style: i && { "--g": gradeColor(i.grade) },
+						children: [/* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+							className: "slot-pick",
+							"aria-expanded": slot === k,
+							onClick: () => {
+								setSlot(slot === k ? null : k);
+								setQuery("");
+							},
+							children: [i ? /* @__PURE__ */ import_jsx_runtime.jsx(Thumb, { item: i }) : /* @__PURE__ */ import_jsx_runtime.jsx("span", { className: "item-img" }), /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+								className: "item-main",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx("small", { children: k }), /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+									className: "item-name",
+									children: i ? displayName(i) : "선택"
+								})]
+							})]
+						}), i && /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+							className: "x",
+							"aria-label": `${k} 빼기`,
+							onClick: () => {
+								const { [k]: _off, ...rest } = set;
+								change(rest);
+							},
+							children: "×"
+						})]
+					}, k);
+				})
+			}),
+			slot && /* @__PURE__ */ import_jsx_runtime.jsxs("section", {
+				className: "picker",
+				"aria-label": `${slot} 고르기`,
+				children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+					className: "bar",
+					children: [
+						/* @__PURE__ */ import_jsx_runtime.jsx("input", {
+							className: "grow",
+							autoFocus: true,
+							value: query,
+							spellCheck: false,
+							"aria-label": `${slot} 검색`,
+							placeholder: `${slot} 검색   예) 힘 >= 500`,
+							onChange: (e) => setQuery(e.target.value)
+						}),
+						slot === "무기" && /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+							className: "chips",
+							children: types.map((t) => /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+								className: "small",
+								"aria-pressed": weapons.includes(t),
+								onClick: () => setWeapons((w) => w.includes(t) ? w.filter((x) => x !== t) : [...w, t]),
+								children: t
+							}, t))
+						}),
+						/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+							className: "count",
+							children: [hits.length, "개"]
+						}),
+						/* @__PURE__ */ import_jsx_runtime.jsx("button", {
+							className: "small",
+							onClick: () => setSlot(null),
+							children: "닫기"
+						})
+					]
+				}), hits.length ? /* @__PURE__ */ import_jsx_runtime.jsx(ItemList, {
+					hits,
+					selected: set[slot] ?? null,
+					onSelect: (id) => {
+						change({
+							...set,
+							[slot]: id
+						});
+						setSlot(null);
+					}
+				}) : /* @__PURE__ */ import_jsx_runtime.jsx("p", {
+					className: "empty",
+					children: "조건에 맞는 장비가 없습니다."
+				})]
+			}),
+			now.length === 0 && shown.length === 1 ? /* @__PURE__ */ import_jsx_runtime.jsx("p", {
+				className: "lead",
+				children: "위에서 부위를 눌러 장비를 고르면 능력치를 더해 보여 줍니다. 세트 3개까지 만들어 비교할 수 있습니다."
+			}) : /* @__PURE__ */ import_jsx_runtime.jsxs(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ import_jsx_runtime.jsxs("section", { children: [
+				/* @__PURE__ */ import_jsx_runtime.jsx("h3", { children: "능력치 합계" }),
+				/* @__PURE__ */ import_jsx_runtime.jsxs("label", {
+					className: "row hint",
+					children: ["내 주 스탯 ", /* @__PURE__ */ import_jsx_runtime.jsxs("select", {
+						value: gear.main,
+						onChange: (e) => onChange({
+							...gear,
+							main: e.target.value
+						}),
+						children: [/* @__PURE__ */ import_jsx_runtime.jsx("option", {
+							value: "",
+							children: "선택 안 함"
+						}), MAIN_STATS.map((m) => /* @__PURE__ */ import_jsx_runtime.jsx("option", { children: m }, m))]
+					})]
+				}),
+				/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+					className: "scroll",
+					children: /* @__PURE__ */ import_jsx_runtime.jsxs("table", {
+						className: "sums",
+						children: [/* @__PURE__ */ import_jsx_runtime.jsx("thead", { children: /* @__PURE__ */ import_jsx_runtime.jsxs("tr", { children: [/* @__PURE__ */ import_jsx_runtime.jsx("th", { children: "능력치" }), shown.map((n) => /* @__PURE__ */ import_jsx_runtime.jsxs("th", {
+							className: "n",
+							children: [
+								"세트 ",
+								n + 1,
+								n === gear.active && shown.length > 1 && " (기준)"
+							]
+						}, n))] }) }), /* @__PURE__ */ import_jsx_runtime.jsxs("tbody", { children: [gear.main && /* @__PURE__ */ import_jsx_runtime.jsxs("tr", {
+							className: "total",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsxs("th", { children: [gear.main, " 총합"] }), shown.map((n) => {
+								const v = mainTotal(worn[n], gear.main);
+								return cell(n, v, mainTotal(now, gear.main), "", false, v ? fmtDiff(v, "") : "0");
+							})]
+						}), rows.map((r) => /* @__PURE__ */ import_jsx_runtime.jsxs("tr", { children: [/* @__PURE__ */ import_jsx_runtime.jsx("th", { children: r.label }), shown.map((n) => {
+							const v = Number(rowValue(r, n).toFixed(6));
+							return cell(n, v, rowValue(r, gear.active), r.unit, r.lowerBetter, r.stats[n].length ? fmtStatValue({
+								name: "",
+								value: v,
+								max: null,
+								unit: r.unit,
+								text: ""
+							}) : "0");
+						})] }, r.key))] })]
+					})
+				}),
+				/* @__PURE__ */ import_jsx_runtime.jsxs("p", {
+					className: "hint",
+					children: ["장비에 적힌 수치를 단순히 더한 값입니다. 게임에서는 % 효과가 곱해지거나 중첩되지 않을 수 있습니다. 패시브·액티브 효과, 캐릭터 기본 능력치, 가방은 넣지 않았습니다.", gear.main && ` ${gear.main} 총합은 ${gear.main}, 주 스탯, 모든 스탯을 더한 값입니다.`]
+				})
+			] }), effects.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsxs("section", { children: [/* @__PURE__ */ import_jsx_runtime.jsxs("h3", { children: [
+				"세트 ",
+				gear.active + 1,
+				"의 효과 ",
+				/* @__PURE__ */ import_jsx_runtime.jsx("small", { children: effects.length })
+			] }), effects.map(({ i, e }, n) => /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+				className: `effect ${e.kind}`,
+				children: [
+					/* @__PURE__ */ import_jsx_runtime.jsxs("h4", { children: [
+						e.name || EFFECT_LABEL[e.kind],
+						" ",
+						/* @__PURE__ */ import_jsx_runtime.jsx("button", {
+							className: "link",
+							style: { color: gradeColor(i.grade) },
+							onClick: () => onOpen(i.id),
+							children: displayName(i)
+						})
+					] }),
+					e.description && /* @__PURE__ */ import_jsx_runtime.jsx("p", { children: e.description }),
+					/* @__PURE__ */ import_jsx_runtime.jsx("p", {
+						className: "attrs",
+						children: [
+							["발동", e.trigger],
+							["지속", e.duration],
+							["최대 중첩", e.maxStacks],
+							["쿨다운", e.cooldown]
+						].filter(([, v]) => v).map(([k, v]) => /* @__PURE__ */ import_jsx_runtime.jsxs("span", { children: [
+							k,
+							" ",
+							/* @__PURE__ */ import_jsx_runtime.jsx("b", { children: v })
+						] }, k))
+					})
+				]
+			}, n))] })] })
+		]
+	}) });
+}
 // src/renderer/src/Views.tsx
 function Compare({ ids, onChange, onOpen }) {
 	const { graph, gradeColor } = useStore();
@@ -14516,6 +15079,8 @@ function SettingsView() {
 var SHOWN = [
 	["browse", "아이템"],
 	["register", "등록"],
+	["drops", "드랍"],
+	["gear", "장비"],
 	["goals", "제작 목표"],
 	["compare", "비교"],
 	["settings", "설정"]
@@ -14531,6 +15096,7 @@ function App() {
 	const [trail, setTrail] = import_react.useState([]);
 	const [compare, setCompare] = import_react.useState([]);
 	const [edit, setEdit] = import_react.useState(null);
+	const [gear, setGear] = useGear();
 	const input = import_react.useRef(null);
 	const detail = import_react.useRef(null);
 	const q = import_react.useDeferredValue(query);
@@ -14541,6 +15107,7 @@ function App() {
 		gradeOrder
 	]);
 	const item = selected === null ? void 0 : graph.byId.get(selected);
+	const weapons = import_react.useMemo(() => weaponTypes(items), [items]);
 	const vocab = import_react.useMemo(() => vocabOf(settings, items), [settings, items]);
 	const statOptions = import_react.useMemo(() => {
 		const m = /* @__PURE__ */ new Map();
@@ -14625,7 +15192,7 @@ function App() {
 		[k]: f[k].includes(v) ? f[k].filter((x) => x !== v) : [...f[k], v]
 	}));
 	const used = (k, names) => names.filter((n) => items.some((i) => i[k] === n));
-	const nFilter = filter.grades.length + filter.slots.length + Number(filter.levelMin !== null) + Number(filter.levelMax !== null) + Number(filter.favorite);
+	const nFilter = filter.grades.length + filter.slots.length + filter.weapons.length + Number(filter.levelMin !== null) + Number(filter.levelMax !== null) + Number(filter.favorite);
 	const cmpCount = compare.filter((i) => graph.byId.has(i)).length;
 	const lv = (s) => s === "" || !Number.isFinite(Number(s)) ? null : Number(s);
 	return /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
@@ -14763,15 +15330,23 @@ function App() {
 					showFilter && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: "filters",
 						children: [
-							[[
-								"grades",
-								"등급",
-								used("grade", vocab.grades)
-							], [
-								"slots",
-								"장비 종류",
-								used("slot", vocab.slots)
-							]].map(([k, label, names]) => names.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsxs("div", { children: [/* @__PURE__ */ import_jsx_runtime.jsx("h4", { children: label }), /* @__PURE__ */ import_jsx_runtime.jsx("p", {
+							[
+								[
+									"grades",
+									"등급",
+									used("grade", vocab.grades)
+								],
+								[
+									"slots",
+									"장비 종류",
+									used("slot", vocab.slots)
+								],
+								[
+									"weapons",
+									"무기 종류",
+									weapons
+								]
+							].map(([k, label, names]) => names.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsxs("div", { children: [/* @__PURE__ */ import_jsx_runtime.jsx("h4", { children: label }), /* @__PURE__ */ import_jsx_runtime.jsx("p", {
 								className: "chips",
 								children: names.map((n) => /* @__PURE__ */ import_jsx_runtime.jsx("button", {
 									"aria-pressed": filter[k].includes(n),
@@ -14894,6 +15469,14 @@ function App() {
 									children: ["← ", displayName(graph.byId.get(trail.at(-1)) ?? emptyItem()) || "이전"]
 								}),
 								/* @__PURE__ */ import_jsx_runtime.jsx("span", { className: "grow" }),
+								isGear(item) && /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+									className: "small",
+									onClick: () => {
+										setGear(putOn(gear, item));
+										toast(`장비 세트 ${gear.active + 1}에 넣었습니다.`);
+									},
+									children: "장비 세트에 넣기"
+								}),
 								/* @__PURE__ */ import_jsx_runtime.jsx("button", {
 									className: "small",
 									"aria-pressed": compare.includes(item.id),
@@ -14944,6 +15527,12 @@ function App() {
 			!api.readOnly && /* @__PURE__ */ import_jsx_runtime.jsx("main", {
 				hidden: view !== "register",
 				children: /* @__PURE__ */ import_jsx_runtime.jsx(Register, { onSaved: () => setView("browse") })
+			}),
+			view === "drops" && /* @__PURE__ */ import_jsx_runtime.jsx(Drops, { onOpen: (id) => void open(id) }),
+			view === "gear" && /* @__PURE__ */ import_jsx_runtime.jsx(Gear, {
+				gear,
+				onChange: setGear,
+				onOpen: (id) => void open(id)
 			}),
 			view === "goals" && /* @__PURE__ */ import_jsx_runtime.jsx("main", { children: /* @__PURE__ */ import_jsx_runtime.jsx(Goals, { onOpen: (id) => void open(id) }) }),
 			view === "compare" && /* @__PURE__ */ import_jsx_runtime.jsx("main", { children: /* @__PURE__ */ import_jsx_runtime.jsx(Compare, {
